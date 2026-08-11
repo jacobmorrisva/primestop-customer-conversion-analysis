@@ -1,0 +1,325 @@
+---
+title: "Improving Conversion at PrimeStop"
+author: "Jacob Morris"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+## Add R libraries here
+library(tidyverse)
+library(tidymodels)
+library(janitor)
+library(skimr)
+library(vip)
+
+# Load data
+primestop <- read_csv("Datasets/primestop_customer_conversion_data.csv") |>
+  clean_names() |>
+  mutate(converted = factor(converted, levels = c(1, 0)))
+
+skim(primestop)
+```
+
+## 1. Introduction
+
+PrimeStop is a regional fuel and convenience retailer that wants to increase the number of fuel only customers who also shop inside the store. Since convenience purchases bring in higher margins than fuel, understanding what causes a customer to convert is important for the company.
+
+This project uses customer level data that includes visit behavior, loyalty enrollment, and store characteristics. The goal is to explore the data, see which factors are linked to conversion, and build models that predict the chance a customer becomes a convenience shopper. A regression model is also used to understand what affects the total number of convenience visits.
+
+Overall, this analysis gives PrimeStop a clear view of customer behavior and provides recommendations that can support marketing, loyalty strategy, and customer engagement.
+
+## 2. Exploratory Data Analysis (EDA)
+
+The EDA shows that a little under half of customers convert into convenience shoppers, with about 43% making at least one in store visit. Loyalty enrollment has a clear relationship with conversion. Customers who are not enrolled convert at about 28%, while customers in the loyalty program convert at about 61%. This is one of the strongest differences in the dataset.
+
+Most customers have zero convenience visits, which makes sense since the dataset includes many fuel only shoppers. The boxplot also shows that customers in the loyalty program tend to have higher convenience visit counts. Overall, the EDA suggests that loyalty enrollment, visit behavior, and store features may play a major role in predicting conversion. These findings helped guide the modeling by highlighting which variables seem most meaningful.
+
+```{r}
+# Summary 1 - tabyl()
+tabyl(primestop$converted)
+```
+
+```{r}
+# Summary 2 - group_by & summarise
+primestop |>
+  group_by(enrolled_in_loyalty) |>
+  summarise(conversion_rate = mean(converted == "1"))
+```
+
+```{r}
+# Summary 3 - numeric means
+primestop |>
+  summarise(across(where(is.numeric), mean, na.rm = TRUE))
+```
+
+```{r}
+# Plot 1 - Bar Chart
+ggplot(primestop, aes(x = converted)) +
+  geom_bar() +
+  labs(title = "Conversion Counts", x = "Converted", y = "Count")
+```
+
+```{r}
+# Plot 2 - Histogram
+ggplot(primestop, aes(x = total_convenience_visits)) +
+  geom_histogram(bins = 30) +
+  labs(title = "Distribution of Convenience Visits",
+       x = "Total Convenience Visits",
+       y = "Count")
+```
+
+```{r}
+# Plot 3 - Boxplot
+ggplot(primestop, aes(x = factor(enrolled_in_loyalty),
+                       y = total_convenience_visits)) +
+  geom_boxplot() +
+  labs(title = "Convenience Visits by Loyalty Enrollment",
+       x = "Loyalty Enrollment",
+       y = "Total Convenience Visits")
+```
+
+## 3. ML Model Building & Evaluation
+
+Across all four models, logistic regression performed the best with an accuracy of 76.2% and the highest AUC at 0.839. The model is simple but still captures the main drivers of conversion. Random forest also performed well with an accuracy of 75.7%, showing it can pick up more complex patterns, but it did not outperform logistic regression in this case.
+
+The decision tree had the lowest accuracy at 72.8%, which is expected since trees tend to be more limited without boosting. The tuned random forest improved structure and stability but still did not pass logistic regression. Overall, logistic regression is the strongest and most reliable model for this dataset.
+
+The ROC curves line up with these results. Logistic regression stays the farthest above the diagonal baseline, showing that it separates converters from non converters more effectively. The tree has the weakest curve and the lowest AUC. These results match what we saw in the EDA since variables like loyalty enrollment and store features behave in a straightforward, linear way, which logistic regression handles well.
+
+```{r}
+# Split Data
+set.seed(1523365)
+
+primestop_split <- initial_split(primestop, prop = 0.75, strata = converted)
+primestop_train <- training(primestop_split)
+primestop_test  <- testing(primestop_split)
+
+primestop_folds <- vfold_cv(primestop_train, v = 5, strata = converted)
+```
+
+```{r}
+# Recipe
+conversion_recipe <- recipe(converted ~ ., data = primestop_train) |>
+  update_role(customer_id, store_id, new_role = "ID") |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+```
+
+```{r}
+# Logistic Regression Model
+logistic_model <- logistic_reg(mode = "classification") |>
+  set_engine("glm")
+
+logistic_workflow <- workflow() |>
+  add_model(logistic_model) |>
+  add_recipe(conversion_recipe)
+```
+
+```{r}
+# Logistic Regression Fit
+logistic_fit <- fit(logistic_workflow, data = primestop_train)
+```
+
+```{r}
+# Logistic Regression Predictions, Metrics, & ROC
+logistic_preds <- predict(logistic_fit, primestop_test, type = "prob") |>
+  bind_cols(predict(logistic_fit, primestop_test)) |>
+  bind_cols(primestop_test |> select(converted))
+
+metrics(logistic_preds, truth = converted, estimate = .pred_class)
+conf_mat(logistic_preds, truth = converted, estimate = .pred_class)
+
+logistic_roc <- logistic_preds |>
+  roc_curve(truth = converted, .pred_1)
+autoplot(logistic_roc)
+```
+
+```{r}
+# Decision Tree Model
+tree_model <- decision_tree(mode = "classification") |>
+  set_engine("rpart")
+
+tree_workflow <- workflow() |>
+  add_model(tree_model) |>
+  add_recipe(conversion_recipe)
+```
+
+```{r}
+# Decision Tree Fit
+tree_fit <- fit(tree_workflow, data = primestop_train)
+```
+
+```{r}
+# Decision Tree Predictions, Metrics, & ROC
+tree_preds <- predict(tree_fit, primestop_test, type = "prob") |>
+  bind_cols(predict(tree_fit, primestop_test)) |>
+  bind_cols(primestop_test |> select(converted))
+
+metrics(tree_preds, truth = converted, estimate = .pred_class)
+conf_mat(tree_preds, truth = converted, estimate = .pred_class)
+
+tree_roc <- tree_preds |>
+  roc_curve(truth = converted, .pred_1)
+autoplot(tree_roc)
+```
+
+```{r}
+# Random Forest Model
+rf_model <- rand_forest(mode = "classification", trees = 500) |>
+  set_engine("ranger")
+
+rf_workflow <- workflow() |>
+  add_model(rf_model) |>
+  add_recipe(conversion_recipe)
+```
+
+```{r}
+# Random Forest Fit
+rf_fit <- fit(rf_workflow, data = primestop_train)
+```
+
+```{r}
+# Random Forest Predictions, Metrics, & ROC
+rf_preds <- predict(rf_fit, primestop_test, type = "prob") |>
+  bind_cols(predict(rf_fit, primestop_test)) |>
+  bind_cols(primestop_test |> select(converted))
+
+metrics(rf_preds, truth = converted, estimate = .pred_class)
+conf_mat(rf_preds, truth = converted, estimate = .pred_class)
+
+rf_roc <- rf_preds |>
+  roc_curve(truth = converted, .pred_1)
+autoplot(rf_roc)
+```
+
+```{r}
+# Random Forest Tunable Model & Workflow
+rf_tune_model <- rand_forest(
+  mode = "classification",
+  trees = 500,
+  mtry = tune(),
+  min_n = tune()
+) |>
+  set_engine("ranger")
+
+rf_tune_workflow <- workflow() |>
+  add_model(rf_tune_model) |>
+  add_recipe(conversion_recipe)
+```
+
+```{r}
+# Random Forest Grid & Tune
+rf_grid <- grid_regular(
+  mtry(range = c(2, 8)),
+  min_n(range = c(2, 10)),
+  levels = 4
+)
+
+rf_tune_results <- tune_grid(
+  rf_tune_workflow,
+  resamples = primestop_folds,
+  grid = rf_grid,
+  metrics = metric_set(accuracy)
+)
+```
+
+```{r}
+# Random Forest Select Best Hyperparameters
+best_rf_params <- select_best(rf_tune_results, "accuracy")
+```
+
+```{r}
+# Random Forest Finalize Workflow
+final_rf_workflow <- finalize_workflow(
+  rf_tune_workflow,
+  best_rf_params
+)
+```
+
+```{r}
+# Random Forest Fit Final Tuned Model
+final_rf_fit <- fit(final_rf_workflow, data = primestop_train)
+```
+
+```{r}
+# Tuned Random Forest Predictions, Metrics, & ROC
+final_rf_preds <- predict(final_rf_fit, primestop_test, type = "prob") |>
+  bind_cols(predict(final_rf_fit, primestop_test)) |>
+  bind_cols(primestop_test |> select(converted))
+
+metrics(final_rf_preds, truth = converted, estimate = .pred_class)
+conf_mat(final_rf_preds, truth = converted, estimate = .pred_class)
+
+final_rf_roc <- final_rf_preds |>
+  roc_curve(truth = converted, .pred_1)
+autoplot(final_rf_roc)
+```
+
+```{r}
+# Calculate all AUC scores
+logistic_auc <- roc_auc(logistic_preds, truth = converted, .pred_1)
+tree_auc     <- roc_auc(tree_preds,     truth = converted, .pred_1)
+rf_auc       <- roc_auc(rf_preds,       truth = converted, .pred_1)
+final_rf_auc <- roc_auc(final_rf_preds, truth = converted, .pred_1)
+```
+
+```{r}
+# Model Comparison Table
+model_comparison <- tibble(
+  Model = c("Logistic Regression", "Decision Tree", "Random Forest", "Tuned Random Forest"),
+  Accuracy = c(
+    accuracy(logistic_preds, truth = converted, estimate = .pred_class)$.estimate,
+    accuracy(tree_preds,     truth = converted, estimate = .pred_class)$.estimate,
+    accuracy(rf_preds,       truth = converted, estimate = .pred_class)$.estimate,
+    accuracy(final_rf_preds, truth = converted, estimate = .pred_class)$.estimate
+  ),
+  Precision = c(
+    precision(logistic_preds, truth = converted, estimate = .pred_class)$.estimate,
+    precision(tree_preds,     truth = converted, estimate = .pred_class)$.estimate,
+    precision(rf_preds,       truth = converted, estimate = .pred_class)$.estimate,
+    precision(final_rf_preds, truth = converted, estimate = .pred_class)$.estimate
+  ),
+  Recall = c(
+    recall(logistic_preds, truth = converted, estimate = .pred_class)$.estimate,
+    recall(tree_preds,     truth = converted, estimate = .pred_class)$.estimate,
+    recall(rf_preds,       truth = converted, estimate = .pred_class)$.estimate,
+    recall(final_rf_preds, truth = converted, estimate = .pred_class)$.estimate
+  ),
+  F1 = c(
+    f_meas(logistic_preds, truth = converted, estimate = .pred_class)$.estimate,
+    f_meas(tree_preds,     truth = converted, estimate = .pred_class)$.estimate,
+    f_meas(rf_preds,       truth = converted, estimate = .pred_class)$.estimate,
+    f_meas(final_rf_preds, truth = converted, estimate = .pred_class)$.estimate
+  ),
+  AUC = c(
+    logistic_auc$.estimate,
+    tree_auc$.estimate,
+    rf_auc$.estimate,
+    final_rf_auc$.estimate
+  )
+)
+
+model_comparison
+```
+
+## 4. Recommendations
+
+Based on the analysis, loyalty enrollment is one of the strongest drivers of conversion. Customers in the loyalty program convert at 61%, compared to 28% for customers who are not enrolled. Because of this, PrimeStop should focus on increasing loyalty sign ups, especially among repeat fuel customers. A simple message at the pump or a small enrollment incentive could help move more fuel only customers into the program.
+
+The models also show that basic visit behavior and store features play a major role. Stores with higher convenience engagement tend to attract more converters, which suggests that improving the in store experience, keeping key items stocked, and promoting high traffic categories could create more conversion lift. Since logistic regression performed the best and showed clear relationships, its results can be used to guide these operational decisions.
+
+PrimeStop should also develop targeted marketing for groups that statistically convert at lower rates. For example, fuel only customers with multiple fuel visits but zero convenience visits should be prioritized for pump side promotions, digital coupons, or small in store rewards to motivate a first visit. Even one conversion can increase long term engagement since convenience spending is generally repeat driven.
+
+Finally, since the models show strong and consistent separation between converters and non converters, PrimeStop could use the final logistic model to score customers and build simple segments. High likelihood customers could receive more personalized in store offers, while low likelihood customers could be targeted with introductory rewards. This allows PrimeStop to use the analysis in a practical way to support marketing, loyalty strategy, and store performance.
+
+## 5. Conclusion
+
+This project helped show what drives a customer to move from fuel only behavior into making at least one convenience store visit. The EDA made it clear that loyalty enrollment, store characteristics, and basic visit patterns are the biggest factors linked to conversion. These early patterns lined up well with the modeling results, which gave even more confidence in the findings.
+
+Across all the classification models, logistic regression performed the best with the highest accuracy and AUC. This shows that the relationship between the predictors and conversion is strong and mostly linear, which makes the model easy to interpret and reliable for practical use. The random forest models also performed well but did not outperform logistic regression in this case.
+
+Overall, the project provides PrimeStop with a solid understanding of customer behavior and a simple, effective way to predict conversion. These insights can support marketing strategy, loyalty sign ups, and in store engagement efforts. Improving loyalty enrollment, building targeted offers, and focusing on high value store features can help drive more customers into the convenience side of the business. The results give PrimeStop a clear path forward based on real customer data.
+
+## 6. Appendix
+
+All R code used for the EDA, ML modeling, and evaluation is shown above. Every table, plot, and model output in the final report was created directly from these code chunks.
